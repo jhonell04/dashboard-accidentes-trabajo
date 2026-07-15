@@ -71,29 +71,26 @@ def cargar_pronostico():
     return pron, met
 
 
+# Las 2 particiones temporales entrenadas en el notebook 03
+PARTICIONES = {
+    "2018-2021 / test 2022  (principal)": "modelo_p0.pkl",
+    "2018-2020 / test 2021  (experimento)": "modelo_p1.pkl",
+}
+
+
 @st.cache_resource
-def cargar_modelo():
+def cargar_paquete(nombre_pkl):
+    """Carga un .pkl de partición (trae los 5 modelos, scaler, métricas y tasas)."""
     import joblib
-    ruta = os.path.join(BASE, "models", "modelo_panel2.pkl")
+    ruta = os.path.join(BASE, "models", nombre_pkl)
     return joblib.load(ruta) if os.path.exists(ruta) else None
 
 
-@st.cache_data
-def tasas_riesgo(_df):
-    """Tasas históricas aprendidas del periodo de entrenamiento (2018-2021)."""
-    tr = _df[(_df["ANIOS"] >= 2018) & (_df["ANIOS"] <= 2021)]
-    return {
-        "global": tr["PERMANENTE"].mean(),
-        "sector": tr.groupby("ACTIVIDAD_ECONOMICA", observed=True)["PERMANENTE"].mean().to_dict(),
-        "region": tr.groupby("REGION", observed=True)["PERMANENTE"].mean().to_dict(),
-        "forma":  tr.groupby("FORMA_DEL_ACCIDENTE_G", observed=True)["PERMANENTE"].mean().to_dict(),
-    }
-
-
-def predecir(paquete, datos_df, entrada):
-    """Reconstruye las features EXACTAMENTE como en el entrenamiento y predice."""
-    t = tasas_riesgo(datos_df)
+def predecir(paquete, algoritmo, entrada):
+    """Reconstruye las features igual que en el entrenamiento y predice con el modelo elegido."""
     mes = int(entrada["mes"])
+    g = paquete["tasa_global"]
+    t = paquete["tasas"]
 
     def estacion(m):
         if m in (12, 1, 2, 3): return "VERANO"
@@ -105,9 +102,9 @@ def predecir(paquete, datos_df, entrada):
         "MES_N": mes,
         "TRIMESTRE": (mes - 1) // 3 + 1,
         "ES_FIN_DE_ANIO": int(mes in (11, 12)),
-        "TASA_SECTOR": t["sector"].get(entrada["sector"], t["global"]),
-        "TASA_REGION": t["region"].get(entrada["region"], t["global"]),
-        "TASA_FORMA":  t["forma"].get(entrada["forma"], t["global"]),
+        "TASA_SECTOR": t["ACTIVIDAD_ECONOMICA"].get(entrada["sector"], g),
+        "TASA_REGION": t["REGION"].get(entrada["region"], g),
+        "TASA_FORMA":  t["FORMA_DEL_ACCIDENTE_G"].get(entrada["forma"], g),
         "REGION": entrada["region"],
         "ACTIVIDAD_ECONOMICA": entrada["sector"],
         "SEXO": entrada["sexo"],
@@ -119,10 +116,10 @@ def predecir(paquete, datos_df, entrada):
     CAT = ["REGION", "ACTIVIDAD_ECONOMICA", "SEXO", "CATEGORIA_OCUPACIONAL",
            "FORMA_DEL_ACCIDENTE_G", "AGENTE_CAUSANTE_G", "ESTACION"]
 
-    X = pd.get_dummies(pd.DataFrame([fila]), columns=CAT, drop_first=False, dtype=int)
-    X = X.reindex(columns=paquete["columnas"], fill_value=0)     # misma estructura del train
+    X = pd.get_dummies(pd.DataFrame([fila]), columns=CAT, drop_first=True, dtype=int)
+    X = X.reindex(columns=paquete["columnas"], fill_value=0)
     X[paquete["num_cols"]] = paquete["scaler"].transform(X[paquete["num_cols"]])
-    return float(paquete["modelo"].predict_proba(X)[0, 1])
+    return float(paquete["modelos"][algoritmo].predict_proba(X)[0, 1])
 
 
 # ─────────────────────────────────────────────────────── BASE DE DATOS (PANEL 4)
@@ -226,6 +223,96 @@ with TABS[0]:
                           coloraxis_showscale=False, xaxis_title="% permanentes", yaxis_title="")
         st.plotly_chart(fig, use_container_width=True)
 
+    # ---------- Perfil numérico por unidad región×sector (base del EDA numérico y del clustering) ----------
+    @st.cache_data
+    def perfil_numerico(dfp):
+        g = dfp.groupby(["REGION", "ACTIVIDAD_ECONOMICA"], observed=True)
+        p = pd.DataFrame({
+            "n_accidentes": g.size(),
+            "tasa_permanente": g["PERMANENTE"].mean() * 100,
+            "prop_masculino": g["SEXO"].apply(lambda s: (s == "MASCULINO").mean() * 100),
+            "concentracion_forma": g["FORMA_DEL_ACCIDENTE_G"].apply(
+                lambda s: s.value_counts(normalize=True).iloc[0] * 100),
+        }).reset_index()
+        p = p[p["n_accidentes"] >= 50].reset_index(drop=True)
+        p["unidad"] = p["ACTIVIDAD_ECONOMICA"].astype(str).str[:22] + " · " + p["REGION"].astype(str)
+        return p
+
+    perfil = perfil_numerico(dfp)
+    VARS = ["tasa_permanente", "prop_masculino", "concentracion_forma", "n_accidentes"]
+    NOMBRES = {"tasa_permanente": "% permanente", "prop_masculino": "% masculino",
+               "concentracion_forma": "concentración forma", "n_accidentes": "nº accidentes"}
+
+    # ---------- Estadísticas descriptivas ----------
+    st.markdown("---")
+    st.subheader("📋 Estadísticas descriptivas")
+    st.caption("Sobre las unidades región×sector con ≥50 accidentes "
+               f"({len(perfil)} unidades). Estas variables describen el *perfil de siniestralidad*.")
+    desc = perfil[VARS].describe().T
+    desc["mediana"] = perfil[VARS].median()
+    desc["IQR"] = perfil[VARS].quantile(.75) - perfil[VARS].quantile(.25)
+    desc = desc[["mean", "50%", "std", "min", "max", "IQR"]]
+    desc.columns = ["media", "mediana", "desv.est.", "mín", "máx", "IQR"]
+    desc.index = [NOMBRES[v] for v in desc.index]
+    st.dataframe(desc.round(2), use_container_width=True)
+
+    # ---------- Histogramas + Boxplots ----------
+    st.markdown("---")
+    st.subheader("📊 Distribuciones (histogramas y boxplots)")
+    var_sel = st.selectbox("Variable a explorar", VARS, format_func=lambda v: NOMBRES[v])
+
+    h1, h2 = st.columns(2)
+    with h1:
+        fig = px.histogram(perfil, x=var_sel, nbins=25, color_discrete_sequence=[GRANATE],
+                           title=f"Histograma · {NOMBRES[var_sel]}")
+        fig.add_vline(x=perfil[var_sel].mean(), line_dash="dash", line_color=AZUL,
+                      annotation_text="media")
+        fig.update_layout(template=TEMPLATE, height=330, bargap=0.05,
+                          xaxis_title=NOMBRES[var_sel], yaxis_title="frecuencia")
+        st.plotly_chart(fig, use_container_width=True)
+    with h2:
+        fig = px.box(perfil, y=var_sel, points="outliers", color_discrete_sequence=[DORADO],
+                     title=f"Boxplot · {NOMBRES[var_sel]} (outliers = regla 1.5·IQR)")
+        fig.update_layout(template=TEMPLATE, height=330, yaxis_title=NOMBRES[var_sel])
+        st.plotly_chart(fig, use_container_width=True)
+
+    # ---------- Outliers 1.5·IQR ----------
+    q1, q3 = perfil[var_sel].quantile(.25), perfil[var_sel].quantile(.75)
+    iqr = q3 - q1
+    li, ls = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+    outliers = perfil[(perfil[var_sel] < li) | (perfil[var_sel] > ls)]
+    o1, o2 = st.columns([1, 2])
+    o1.metric(f"Outliers en '{NOMBRES[var_sel]}'", len(outliers),
+              help=f"Fuera del rango [{li:.1f}, {ls:.1f}] según 1.5·IQR")
+    with o2:
+        if len(outliers):
+            st.caption("Unidades atípicas (no se eliminan: son perfiles reales de interés):")
+            st.dataframe(outliers[["unidad", "n_accidentes", var_sel]]
+                         .sort_values(var_sel, ascending=False).head(6).round(1),
+                         use_container_width=True, hide_index=True)
+        else:
+            st.caption("No hay outliers para esta variable según la regla 1.5·IQR.")
+
+    # ---------- Mapa de correlación ----------
+    st.markdown("---")
+    st.subheader("🔗 Mapa de correlación")
+    corr = perfil[VARS].corr()
+    corr.index = [NOMBRES[v] for v in corr.index]
+    corr.columns = [NOMBRES[v] for v in corr.columns]
+    fig = px.imshow(corr, text_auto=".2f", aspect="auto", zmin=-1, zmax=1,
+                    color_continuous_scale="RdBu_r",
+                    title="Correlación entre variables del perfil")
+    fig.update_layout(template=TEMPLATE, height=400)
+    st.plotly_chart(fig, use_container_width=True)
+    altas = [(corr.index[i], corr.columns[j], corr.iloc[i, j])
+             for i in range(len(corr)) for j in range(i + 1, len(corr))
+             if abs(corr.iloc[i, j]) > 0.7]
+    if altas:
+        st.caption("Correlaciones fuertes (|r|>0.7): " +
+                   ", ".join(f"{a}↔{b} ({r:.2f})" for a, b, r in altas))
+    else:
+        st.caption("✅ Ninguna correlación fuerte (|r|>0.7) → las variables aportan información no redundante.")
+
     # ---------- Clustering ----------
     st.markdown("---")
     st.subheader("Clustering de unidades región × sector")
@@ -315,65 +402,85 @@ with TABS[1]:
     st.header("Panel 2 · Modelo predictivo de severidad")
     st.caption("¿Este accidente dejará al trabajador con una **secuela permanente**?")
 
-    paquete = cargar_modelo()
-
     st.info("🛡️ **Anti-*data leakage*:** el modelo NO usa la naturaleza de la lesión ni la parte "
             "del cuerpo (son la *consecuencia*). Predice desde el **contexto laboral** → sirve para **PREVENIR**.")
 
-    # ---------- Comparación de los 5 modelos ----------
-    st.subheader("Comparación de los 5 algoritmos (test = 2022)")
-    metricas = pd.DataFrame({
-        "Modelo": ["Regresión Logística", "XGBoost", "Random Forest",
-                   "Árbol de Decisión", "KNN"],
-        "Accuracy": [0.781, 0.827, 0.835, 0.825, 0.774],
-        "Precisión": [0.483, 0.550, 0.565, 0.547, 0.459],
-        "Recall": [0.894, 0.874, 0.870, 0.861, 0.555],
-        "F1": [0.627, 0.675, 0.685, 0.669, 0.503],
-        "ROC-AUC": [0.889, 0.905, 0.907, 0.877, 0.788],
-    }).set_index("Modelo")
+    # ══ COMBOBOX 1: partición temporal (responde: "¿qué pasa si cambias el train/test?") ══
+    st.markdown("#### ⚙️ Configuración del experimento")
+    col_p, col_a = st.columns(2)
+    nombre_part = col_p.selectbox(
+        "🗓️ Partición temporal (train / test)",
+        list(PARTICIONES.keys()),
+        help="Cambia el corte temporal y observa cómo cambian TODAS las métricas. "
+             "Es la respuesta a la pregunta '¿qué pasa si cambias el train/test?'")
+    paquete = cargar_paquete(PARTICIONES[nombre_part])
 
+    if paquete is None:
+        st.error("No se encontró el .pkl de esta partición. Ejecuta el notebook 03 y copia "
+                 "`models/modelo_p0.pkl` y `modelo_p1.pkl`.")
+        st.stop()
+
+    # ══ COMBOBOX 2: algoritmo (los 5 modelos) ══
+    algoritmo = col_a.selectbox("🤖 Algoritmo", list(paquete["modelos"].keys()),
+                                help="Los 5 algoritmos entrenados con esta partición")
+
+    met_df = pd.DataFrame(paquete["metricas"]).set_index("Modelo")
+    cm_dict = {m["Modelo"]: m["cm"] for m in paquete["metricas"]}
+
+    # Info de la partición activa
+    i1, i2, i3, i4 = st.columns(4)
+    i1.metric("Entrena con", f"{paquete['n_train']:,}")
+    i2.metric("Prueba con", f"{paquete['n_test']:,}")
+    i3.metric("% permanente (test)", f"{paquete['tasa_test']:.1f}%")
+    mejor_recall = met_df["Recall"].idxmax()
+    i4.metric("Mejor recall", f"{met_df['Recall'].max():.3f}", delta=mejor_recall)
+
+    st.markdown("---")
+
+    # ---------- Comparación de los 5 modelos (de la partición elegida) ----------
+    st.subheader(f"Comparación de los 5 algoritmos · {nombre_part}")
     cc1, cc2 = st.columns([3, 2])
     with cc1:
-        st.dataframe(metricas.style
+        st.dataframe(met_df[["Accuracy", "Precisión", "Recall", "F1", "ROC-AUC"]].style
                      .background_gradient(subset=["Recall", "F1", "ROC-AUC"], cmap="Greens")
                      .format("{:.3f}"), use_container_width=True)
-        st.caption("⚠️ Un modelo que dijera *'nunca es permanente'* tendría **79% de accuracy** "
-                   "y **recall = 0** → inútil. Por eso el criterio es **RECALL**.")
+        st.caption("⚠️ Un modelo que dijera *'nunca es permanente'* tendría alto accuracy y "
+                   "**recall = 0** → inútil. Por eso el criterio es **RECALL**.")
     with cc2:
         fig = go.Figure()
         for met in ["Precisión", "Recall", "F1", "ROC-AUC"]:
-            fig.add_trace(go.Bar(name=met, x=metricas.index, y=metricas[met]))
+            fig.add_trace(go.Bar(name=met, x=met_df.index, y=met_df[met]))
         fig.update_layout(template=TEMPLATE, height=300, barmode="group",
                           yaxis_range=[0, 1], title="Métricas por modelo",
                           legend=dict(orientation="h", y=1.15))
         st.plotly_chart(fig, use_container_width=True)
 
-    # ---------- Matriz de confusión ----------
-    st.subheader("Matriz de confusión · modelo elegido")
+    # ---------- Matriz de confusión del algoritmo elegido ----------
+    st.subheader(f"Matriz de confusión · {algoritmo}")
     mc1, mc2 = st.columns([1, 2])
     with mc1:
-        cm = np.array([[8570, 2242], [297, 2513]])   # del notebook (Regresión Logística)
+        cm = np.array(cm_dict[algoritmo])
         fig = px.imshow(cm, text_auto=True, color_continuous_scale="Reds",
                         x=["Pred: No perm.", "Pred: Permanente"],
                         y=["Real: No perm.", "Real: Permanente"])
         fig.update_layout(template=TEMPLATE, height=320, coloraxis_showscale=False)
         st.plotly_chart(fig, use_container_width=True)
     with mc2:
-        st.markdown("""
-        **Justificación escrita del modelo elegido**
+        st.markdown(f"""
+        **Métricas de {algoritmo}** (partición {nombre_part}):
+        - **Recall:** {met_df.loc[algoritmo, 'Recall']:.3f} · **Precisión:** {met_df.loc[algoritmo, 'Precisión']:.3f}
+        - **F1:** {met_df.loc[algoritmo, 'F1']:.3f} · **ROC-AUC:** {met_df.loc[algoritmo, 'ROC-AUC']:.3f}
 
-        Se elige el modelo de mayor **RECALL** en la clase *permanente*, porque el costo de los
-        dos errores es radicalmente asimétrico:
-
-        - **Falso positivo** → se fiscaliza una empresa de más. *Costo: horas de un inspector.*
-        - **Falso negativo** → un accidente que dejará al trabajador **discapacitado de por vida**
-          se clasifica como leve y **no se previene**. *Costo: humano e irreversible.*
-
-        Con clases desbalanceadas (18/82), el **accuracy engaña**. Métricas de control: **F1** y **ROC-AUC**.
-
-        **Validez:** *split* temporal (train 2018-21 / test 2022) · SMOTE solo en train ·
-        variables de consecuencia excluidas.
+        **Justificación del criterio (recall):** el costo de los errores es asimétrico.
+        Un **falso negativo** (predecir "leve" y que el trabajador quede discapacitado de por vida)
+        es humano e irreversible; un **falso positivo** solo cuesta una inspección de más.
+        Con clases desbalanceadas el **accuracy engaña**, por eso priorizamos **recall**.
         """)
+
+    st.info("💡 **Para la exposición:** cambia la **partición** arriba y observa cómo el recall "
+            "baja de ~0.89 (2018-21/2022) a ~0.75 (2018-20/2021). Con más años de entrenamiento el "
+            "modelo generaliza mejor. Nota que el **accuracy casi no cambia pero el recall sí** → "
+            "por eso el accuracy no es fiable con clases desbalanceadas.")
 
     # ---------- SHAP ----------
     st.subheader("SHAP · ¿qué empuja a que un accidente sea permanente?")
@@ -381,48 +488,45 @@ with TABS[1]:
     if os.path.exists(shap_img):
         st.image(shap_img, use_container_width=True)
     else:
-        st.warning("Guarda el `summary_plot` del notebook 03 como `assets/shap_summary.png` "
-                   "para mostrarlo aquí.")
+        st.warning("Guarda el `summary_plot` del notebook 03 como `assets/shap_summary.png`.")
 
     # ---------- Predictor en vivo ----------
     st.markdown("---")
     st.subheader("🔮 Predice un caso")
+    st.caption(f"Usa el algoritmo **{algoritmo}** de la partición **{nombre_part}**.")
 
-    if paquete is None:
-        st.error("No se encontró `models/modelo_panel2.pkl`. Ejecuta el notebook 03 primero.")
-    else:
-        p1, p2, p3 = st.columns(3)
-        v_region = p1.selectbox("Región", sorted(df["REGION"].astype(str).unique()), key="p2_reg")
-        v_sector = p1.selectbox("Sector económico", sorted(df["ACTIVIDAD_ECONOMICA"].astype(str).unique()), key="p2_sec")
-        v_sexo = p2.selectbox("Sexo", sorted(df["SEXO"].astype(str).unique()), key="p2_sex")
-        v_ocup = p2.selectbox("Categoría ocupacional", sorted(df["CATEGORIA_OCUPACIONAL"].astype(str).unique()), key="p2_ocu")
-        v_forma = p3.selectbox("Forma del accidente", sorted(df["FORMA_DEL_ACCIDENTE_G"].astype(str).unique()), key="p2_for")
-        v_agente = p3.selectbox("Agente causante", sorted(df["AGENTE_CAUSANTE_G"].astype(str).unique()), key="p2_age")
-        v_mes = st.slider("Mes", 1, 12, 6, key="p2_mes")
+    p1, p2, p3 = st.columns(3)
+    v_region = p1.selectbox("Región", sorted(df["REGION"].astype(str).unique()), key="p2_reg")
+    v_sector = p1.selectbox("Sector económico", sorted(df["ACTIVIDAD_ECONOMICA"].astype(str).unique()), key="p2_sec")
+    v_sexo = p2.selectbox("Sexo", sorted(df["SEXO"].astype(str).unique()), key="p2_sex")
+    v_ocup = p2.selectbox("Categoría ocupacional", sorted(df["CATEGORIA_OCUPACIONAL"].astype(str).unique()), key="p2_ocu")
+    v_forma = p3.selectbox("Forma del accidente", sorted(df["FORMA_DEL_ACCIDENTE_G"].astype(str).unique()), key="p2_for")
+    v_agente = p3.selectbox("Agente causante", sorted(df["AGENTE_CAUSANTE_G"].astype(str).unique()), key="p2_age")
+    v_mes = st.slider("Mes", 1, 12, 6, key="p2_mes")
+    umbral = st.slider("Umbral de decisión", 0.1, 0.9, 0.5, 0.05,
+                       help="Bájalo para detectar más casos graves (↑recall, ↓precisión)")
 
-        umbral = st.slider("Umbral de decisión", 0.1, 0.9, 0.5, 0.05,
-                           help="Bájalo para detectar más casos graves (↑recall, ↓precisión)")
+    if st.button("Predecir", type="primary"):
+        prob = predecir(paquete, algoritmo, dict(region=v_region, sector=v_sector, sexo=v_sexo,
+                                                 ocupacion=v_ocup, forma=v_forma,
+                                                 agente=v_agente, mes=v_mes))
+        es_perm = prob >= umbral
+        r1, r2 = st.columns([1, 2])
+        r1.metric("Probabilidad de secuela permanente", f"{prob*100:.1f}%")
+        if es_perm:
+            r2.error(f"⚠️ **RIESGO ALTO** — se predice **secuela PERMANENTE** "
+                     f"(probabilidad {prob*100:.1f}% ≥ umbral {umbral*100:.0f}%)")
+        else:
+            r2.success(f"✅ Riesgo bajo — no se predice secuela permanente "
+                       f"(probabilidad {prob*100:.1f}% < umbral {umbral*100:.0f}%)")
+        st.session_state["ultima_prediccion"] = {
+            "region": v_region, "sector": v_sector, "sexo": v_sexo, "ocupacion": v_ocup,
+            "forma": v_forma, "agente": v_agente, "mes": v_mes,
+            "prediccion": "PERMANENTE" if es_perm else "NO PERMANENTE",
+            "probabilidad": round(float(prob), 4),
+        }
+        st.info("💾 Ve al **Panel 4** para guardar esta consulta.")
 
-        if st.button("Predecir", type="primary"):
-            prob = predecir(paquete, df, dict(region=v_region, sector=v_sector, sexo=v_sexo,
-                                              ocupacion=v_ocup, forma=v_forma,
-                                              agente=v_agente, mes=v_mes))
-            es_perm = prob >= umbral
-            r1, r2 = st.columns([1, 2])
-            r1.metric("Probabilidad de secuela permanente", f"{prob*100:.1f}%")
-            if es_perm:
-                r2.error(f"⚠️ **RIESGO ALTO** — se predice **secuela PERMANENTE** "
-                         f"(probabilidad {prob*100:.1f}% ≥ umbral {umbral*100:.0f}%)")
-            else:
-                r2.success(f"✅ Riesgo bajo — no se predice secuela permanente "
-                           f"(probabilidad {prob*100:.1f}% < umbral {umbral*100:.0f}%)")
-            st.session_state["ultima_prediccion"] = {
-                "region": v_region, "sector": v_sector, "sexo": v_sexo, "ocupacion": v_ocup,
-                "forma": v_forma, "agente": v_agente, "mes": v_mes,
-                "prediccion": "PERMANENTE" if es_perm else "NO PERMANENTE",
-                "probabilidad": round(float(prob), 4),
-            }
-            st.info("💾 Ve al **Panel 4** para guardar esta consulta.")
 
 # ═══════════════════════════════════════════════════════════ PANEL 3 · PRONÓSTICO
 with TABS[2]:

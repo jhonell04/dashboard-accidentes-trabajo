@@ -34,5 +34,6 @@ for f in ["datos.parquet", "clusters_panel1.csv", "pronostico_panel3.csv", "metr
     ruta = os.path.join(DATA, f)
     print(f"  {'OK ' if os.path.exists(ruta) else 'FALTA'}  {f}")
 print("\nY en 'models/':")
-ruta = os.path.join(BASE, "models", "modelo_panel2.pkl")
-print(f"  {'OK ' if os.path.exists(ruta) else 'FALTA'}  modelo_panel2.pkl")
+for f in ["modelo_p0.pkl", "modelo_p1.pkl"]:
+    ruta = os.path.join(BASE, "models", f)
+    print(f"  {'OK ' if os.path.exists(ruta) else 'FALTA'}  {f}")

@@ -21,7 +21,8 @@ proyecto/
 │   ├── pronostico_panel3.csv (genera notebook 05)
 │   └── metricas_panel3.csv   (genera notebook 05)
 ├── models/
-│   └── modelo_panel2.pkl     (genera notebook 03)
+│   ├── modelo_p0.pkl         (partición 2018-2021/2022 · genera notebook 03)
+│   └── modelo_p1.pkl         (partición 2018-2020/2021 · genera notebook 03)
 ├── assets/
 │   └── shap_summary.png      (exportar del notebook 03)
 └── programas/
@@ -44,7 +45,7 @@ pip install -r requirements.txt
 
 ### 2. Ejecutar los notebooks EN ORDEN
 `01` → `02` → `03` → `04` → `05`
-(generan `limpio.csv`, `modelo_panel2.pkl`, `clusters_panel1.csv`, `pronostico_panel3.csv`)
+(generan `limpio.csv`, `modelo_p0.pkl`, `modelo_p1.pkl`, `clusters_panel1.csv`, `pronostico_panel3.csv`)
 
 ### 3. Comprimir los datos para el dashboard
 ```bash
@@ -78,7 +79,7 @@ Se abre en `http://localhost:8501`
 | Panel | Contenido | Métricas |
 |---|---|---|
 | **1 · EDA + Clustering** | Estadísticas, barras, K-means con **método del codo**, PCA 2D, interpretación | **Silueta 0.541** · Inercia |
-| **2 · Predictivo** | **5 algoritmos** comparados, matriz de confusión, SHAP, predictor en vivo | **Recall 0.894** · ROC-AUC 0.907 |
+| **2 · Predictivo** | **5 algoritmos** × **2 particiones** (combobox), matriz de confusión, SHAP, predictor | **Recall 0.894** · ROC-AUC 0.907 |
 | **3 · Pronóstico** | Serie + tendencia, 4 modelos, pronóstico a 6 meses | **MAPE 6.13%** · RMSE 222 |
 | **4 · CRUD** | Guardar / listar / editar / eliminar consultas + timestamp | SQLite |
 
@@ -112,5 +113,5 @@ Se abre en `http://localhost:8501`
 | Integrante | Panel | Qué puede modificar en vivo |
 |---|---|---|
 | **A** | Panel 1 | El slider de **k** → ver cómo cambian la silueta y los clusters |
-| **B** | Panel 2 | El **umbral de decisión** → ver el intercambio recall ↔ precisión |
+| **B** | Panel 2 | La **partición** (2018-21/2022 vs 2018-20/2021) y el **umbral** → ver cómo cambian las métricas |
 | **C** | Panel 3 + 4 | El modelo de pronóstico · el flujo CRUD completo |
